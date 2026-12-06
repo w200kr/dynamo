@@ -225,6 +225,22 @@ impl Client {
         self.primary_lease
     }
 
+    /// Remember a key written under the primary lease so it can be put back if etcd loses the
+    /// lease and it is granted again (`ETCD_LEASE_LOSS_POLICY=reregister`).
+    /// `answer` is the header of the response that confirmed the write.
+    fn record_leased(
+        &self,
+        lease_id: u64,
+        key: &str,
+        value: &[u8],
+        answer: Option<&etcd_client::ResponseHeader>,
+    ) {
+        if self.primary_lease != 0 && lease_id == self.primary_lease {
+            let revision = answer.map(|header| header.revision());
+            self.connector.record_leased(key, value, revision);
+        }
+    }
+
     /// Probe etcd connectivity via the maintenance status RPC.
     /// Returns immediately with no side effects; a missing key is not an error.
     /// A follower can answer this RPC even without quorum, so we also reject
@@ -263,17 +279,19 @@ impl Client {
         let txn = Txn::new()
             .when(vec![Compare::version(key, CompareOp::Equal, 0)]) // Ensure the lock does not exist
             .and_then(vec![
-                TxnOp::put(key, value, Some(put_options)), // Create the object
+                TxnOp::put(key, value.clone(), Some(put_options)), // Create the object
             ])
             .or_else(vec![
                 TxnOp::get(key, None), // Key exists, get its info
             ]);
 
         // Execute the transaction
+        let _gate = self.connector.leased_write().await;
         let result = self.connector.get_client().kv_client().txn(txn).await?;
 
         // Created
         if result.succeeded() {
+            self.record_leased(id, key, &value, result.header());
             return Ok(None);
         }
 
@@ -320,10 +338,12 @@ impl Client {
             ]);
 
         // Execute the transaction
+        let _gate = self.connector.leased_write().await;
         let result = self.connector.get_client().kv_client().txn(txn).await?;
 
         // We have to enumerate the response paths to determine if the transaction succeeded
         if result.succeeded() {
+            self.record_leased(id, key.as_str(), &value, result.header());
             Ok(())
         } else {
             match result.op_responses().first() {
@@ -351,12 +371,14 @@ impl Client {
     ) -> Result<()> {
         let id = lease_id.unwrap_or(self.lease_id());
         let put_options = PutOptions::new().with_lease(id as i64);
-        let _ = self
+        let _gate = self.connector.leased_write().await;
+        let response = self
             .connector
             .get_client()
             .kv_client()
             .put(key.as_ref(), value.as_ref(), Some(put_options))
             .await?;
+        self.record_leased(id, key.as_ref(), value.as_ref(), response.header());
         Ok(())
     }
 
@@ -366,16 +388,22 @@ impl Client {
         entries: Vec<(String, Vec<u8>)>,
         lease_id: Option<u64>,
     ) -> Result<()> {
-        let options = PutOptions::new().with_lease(lease_id.unwrap_or(self.lease_id()) as i64);
+        let id = lease_id.unwrap_or(self.lease_id());
+        let options = PutOptions::new().with_lease(id as i64);
         let operations: Vec<_> = entries
-            .into_iter()
-            .map(|(key, value)| TxnOp::put(key, value, Some(options.clone())))
+            .iter()
+            .map(|(key, value)| TxnOp::put(key.as_str(), value.clone(), Some(options.clone())))
             .collect();
-        self.connector
+        let _gate = self.connector.leased_write().await;
+        let response = self
+            .connector
             .get_client()
             .kv_client()
             .txn(Txn::new().and_then(operations))
             .await?;
+        for (key, value) in &entries {
+            self.record_leased(id, key, value, response.header());
+        }
         Ok(())
     }
 
@@ -388,12 +416,20 @@ impl Client {
         let options = options
             .unwrap_or_default()
             .with_lease(self.lease_id() as i64);
-        self.connector
+        let _gate = self.connector.leased_write().await;
+        let response = self
+            .connector
             .get_client()
             .kv_client()
             .put(key.as_ref(), value.as_ref(), Some(options))
-            .await
-            .map_err(|err| err.into())
+            .await?;
+        self.record_leased(
+            self.lease_id(),
+            key.as_ref(),
+            value.as_ref(),
+            response.header(),
+        );
+        Ok(response)
     }
 
     /// Replace an existing value with a compare-on-mod-revision transaction.
@@ -419,7 +455,8 @@ impl Client {
         }
         let expected_mod_revision = current.mod_revision();
 
-        let put_options = PutOptions::new().with_lease(lease_id.unwrap_or(self.lease_id()) as i64);
+        let id = lease_id.unwrap_or(self.lease_id());
+        let put_options = PutOptions::new().with_lease(id as i64);
         let txn = Txn::new()
             .when(vec![Compare::mod_revision(
                 key,
@@ -433,8 +470,10 @@ impl Client {
             )])
             .or_else(vec![TxnOp::get(key, None)]);
 
+        let _gate = self.connector.leased_write().await;
         let result = self.connector.get_client().kv_client().txn(txn).await?;
         if result.succeeded() {
+            self.record_leased(id, key, value.as_ref(), result.header());
             return Ok(CompareAndPutOutcome::Updated);
         }
 
@@ -464,11 +503,32 @@ impl Client {
         key: impl Into<Vec<u8>>,
         options: Option<DeleteOptions>,
     ) -> Result<u64> {
-        self.connector
-            .get_client()
-            .kv_client()
-            .delete(key, options)
-            .await
+        let key: Vec<u8> = key.into();
+        // Only single-key deletes are tracked; every caller passes no options.
+        let tracked = options.is_none();
+        let result = {
+            let _gate = self.connector.leased_write().await;
+            // Forgotten before the call: a delete that was sent is not put back after a lease
+            // loss, even when etcd did not confirm it or the caller stopped waiting.
+            if tracked {
+                self.connector.forget_leased(&key);
+            }
+            let result = self
+                .connector
+                .get_client()
+                .kv_client()
+                .delete(key.clone(), options)
+                .await;
+            if tracked && let Ok(response) = &result {
+                let revision = response.header().map(|header| header.revision());
+                self.connector.forget_leased_at(&key, revision);
+            }
+            result
+        };
+        if tracked {
+            self.connector.drop_forgotten();
+        }
+        result
             .map(|del_response| del_response.deleted() as u64)
             .map_err(|err| err.into())
     }

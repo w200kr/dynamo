@@ -261,6 +261,12 @@ pub mod etcd {
     /// ETCD lease TTL in seconds (default: 30)
     pub const ETCD_LEASE_TTL: &str = "ETCD_LEASE_TTL";
 
+    /// What to do when the primary lease cannot be renewed within its TTL (default: shutdown).
+    /// `shutdown` ends the runtime; `retry` keeps reconnecting and ends it only when etcd
+    /// answers that the lease is gone; `reregister` additionally grants the lease again under
+    /// the same id and puts back the keys written under it.
+    pub const ETCD_LEASE_LOSS_POLICY: &str = "ETCD_LEASE_LOSS_POLICY";
+
     /// Maximum time in seconds to retry the initial ETCD connection (default: 120)
     pub const ETCD_STARTUP_CONNECT_TIMEOUT_SECONDS: &str = "ETCD_STARTUP_CONNECT_TIMEOUT_SECONDS";
 

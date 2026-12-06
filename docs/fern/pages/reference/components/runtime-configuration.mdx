@@ -366,6 +366,18 @@ For image edits, these limits apply alongside the
 
 ## Fault tolerance
 
+<ParamField path="ETCD_LEASE_LOSS_POLICY" type="string" default="shutdown">
+  What a process using the `etcd` discovery backend does when its primary lease cannot be renewed
+  within the lease TTL. `shutdown` stops the runtime once the TTL has passed without a renewal.
+  `retry` keeps reconnecting past the TTL and stops only when etcd answers that the lease no longer
+  exists. `reregister` also keeps reconnecting and, when etcd answers that the lease no longer exists,
+  grants it again under the same lease ID and puts back the keys the process wrote under it, so the
+  instance ID and its registrations are unchanged. Locks taken under the lease are not restored. The
+  process reads this value once when it creates the lease.
+
+  <span className="enum-values"><span className="enum-label">Allowed values:</span> <Badge intent="note" minimal>shutdown</Badge> <Badge intent="note" minimal>retry</Badge> <Badge intent="note" minimal>reregister</Badge></span>
+</ParamField>
+
 <ParamField path="DYN_RUNTIME_INHIBITED_DURATION_SECS" type="integer" default="5">
   Maximum number of seconds that a runtime client locally removes a worker from normal routing after
   a request-path failure while service discovery propagates the worker state. Set to `0` to disable

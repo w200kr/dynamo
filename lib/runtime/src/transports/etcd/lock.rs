@@ -21,6 +21,11 @@ const DEFAULT_READ_LOCK_TIMEOUT_SECS: u64 = 30;
 /// - Read locks are shared (multiple readers allowed, but no writers)
 /// - All lock operations use atomic compare-and-set to ensure correctness
 /// - Locks are bound to leases for automatic cleanup on client failure
+///
+/// A lock lives and dies with the primary lease. With `ETCD_LEASE_LOSS_POLICY=reregister` the
+/// process outlives a lease loss, but its lock keys are not put back: after the loss another
+/// process may hold the lock, and a guard taken before it no longer protects anything.
+/// Releasing such a guard still deletes the lock key, whoever holds it by then.
 #[derive(Clone)]
 pub struct DistributedRWLock {
     lock_prefix: String,
