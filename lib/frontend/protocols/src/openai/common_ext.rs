@@ -147,6 +147,154 @@ pub(crate) fn extract_guided_decoding_options(
     )
 }
 
+/// Request key of vLLM's nested guided-decoding object.
+pub const STRUCTURED_OUTPUTS_FIELD: &str = "structured_outputs";
+
+/// Error text for a folded `structured_outputs` constraint colliding with
+/// `response_format`, mirroring vLLM's single-constraint rejection
+/// (`StructuredOutputsParams::__post_init__`, vllm/sampling_params.py).
+const RESPONSE_FORMAT_CONFLICT: &str = "You can only use one kind of structured outputs constraint but multiple are specified: \
+     `structured_outputs` and `response_format`";
+
+/// Fold vLLM's nested `structured_outputs` object into the legacy `guided_*`
+/// fields of `CommonExt`.
+///
+/// vLLM's OpenAI server reads guided decoding only from `structured_outputs`
+/// (it ignores top-level `guided_*`), while this frontend reads only the
+/// top-level fields and keeps `structured_outputs` among the unknown fields.
+/// Without this fold the nested constraint never reaches the engine: the
+/// request is rejected as unsupported, or answered unconstrained when
+/// `DYN_IGNORE_OPENAI_FE_UNSUPPORTED_FIELDS` is set.
+///
+/// Rules, following vLLM's server:
+/// - `json`, `regex`, `choice`, `grammar` and `json_object: true` (as the
+///   `{"type": "object"}` schema the frontend uses for that response format)
+///   become the matching `guided_*` constraint. When any of them is present,
+///   the top-level `guided_json`/`guided_regex`/`guided_choice`/`guided_grammar`
+///   and `guided_whitespace_pattern` are replaced, since vLLM ignores them.
+/// - `whitespace_pattern` becomes `guided_whitespace_pattern` together with a
+///   constraint. On its own it is no constraint (vLLM rejects it), so it stays
+///   unknown and keeps its previous handling.
+/// - `response_format` is composed the way vLLM 0.33's server composes it
+///   before its single-constraint check (`structured_outputs_from_response_format`
+///   in vllm/entrypoints/generate/base/protocol.py): `json_object` beside a
+///   nested `json` constraint is a conflict (400), while `json_schema` replaces
+///   the nested `json` outright (response_format wins). Other folded constraint
+///   kinds (`regex`, `choice`, `grammar`) keep two constraints next to either
+///   response format, which the existing guided-decoding validation rejects —
+///   the same verdict vLLM gives. A nested `json_object: true` is the same
+///   constraint as `response_format: json_object` (vLLM sets one field), so
+///   that pair stays a single constraint.
+/// - Keys this frontend cannot express (`structural_tag`, `disable_*: true`,
+///   `json_object: false`, a second spelling of the JSON constraint) and values
+///   of the wrong type stay in `extra` under `structured_outputs`, keeping their
+///   previous handling. `null` values and `disable_*: false` are no-ops.
+pub fn fold_structured_outputs(
+    common: &mut CommonExt,
+    extra: &mut std::collections::HashMap<String, serde_json::Value>,
+    response_format: Option<&dynamo_protocols::types::ResponseFormat>,
+) -> anyhow::Result<()> {
+    use serde_json::Value;
+
+    let Some(value) = extra.remove(STRUCTURED_OUTPUTS_FIELD) else {
+        return Ok(());
+    };
+    let Value::Object(mut nested) = value else {
+        extra.insert(STRUCTURED_OUTPUTS_FIELD.to_string(), value);
+        return Ok(());
+    };
+    nested.retain(|_, value| !value.is_null());
+    for key in ["disable_any_whitespace", "disable_additional_properties"] {
+        if nested.get(key) == Some(&Value::Bool(false)) {
+            nested.remove(key);
+        }
+    }
+
+    fn take_string(nested: &mut serde_json::Map<String, Value>, key: &str) -> Option<String> {
+        match nested.get(key) {
+            Some(Value::String(_)) => match nested.remove(key) {
+                Some(Value::String(text)) => Some(text),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    let mut json = match nested.get("json") {
+        Some(Value::Object(_)) | Some(Value::String(_)) => nested.remove("json"),
+        _ => None,
+    };
+    // Whether `json` came from the `json_object: true` spelling: vLLM keeps one
+    // `json_object` field, so that spelling and `response_format: json_object`
+    // are the same constraint, not two.
+    let mut json_is_json_object = false;
+    if json.is_none() && nested.get("json_object") == Some(&Value::Bool(true)) {
+        nested.remove("json_object");
+        json = Some(serde_json::json!({"type": "object"}));
+        json_is_json_object = true;
+    }
+    let regex = take_string(&mut nested, "regex");
+    let grammar = take_string(&mut nested, "grammar");
+    let choice = match nested.get("choice") {
+        Some(Value::Array(items)) if !items.is_empty() && items.iter().all(Value::is_string) => {
+            match nested.remove("choice") {
+                Some(Value::Array(items)) => Some(
+                    items
+                        .into_iter()
+                        .filter_map(|item| match item {
+                            Value::String(text) => Some(text),
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>(),
+                ),
+                _ => None,
+            }
+        }
+        _ => None,
+    };
+    let whitespace_pattern = take_string(&mut nested, "whitespace_pattern");
+
+    // Compose `response_format` over the nested constraint the way vLLM 0.33
+    // does (its merge runs before `StructuredOutputsParams::__post_init__`):
+    // `json_object` next to a folded `json` constraint is two constraints
+    // (vLLM rejects), `json_schema` replaces the nested `json` (vLLM keeps one
+    // `json` field, so response_format wins). `json_object: true` and
+    // `response_format: json_object` are one constraint. `regex`, `choice` and
+    // `grammar` keep their second constraint either way and are rejected by
+    // the existing guided-decoding validation, so they need no action here.
+    use dynamo_protocols::types::ResponseFormat;
+    match response_format {
+        Some(ResponseFormat::JsonObject) if json.is_some() && !json_is_json_object => {
+            anyhow::bail!("{}", RESPONSE_FORMAT_CONFLICT);
+        }
+        Some(ResponseFormat::JsonSchema { json_schema }) if !json_schema.schema.is_null() => {
+            if json.is_some() && json_is_json_object {
+                anyhow::bail!("{}", RESPONSE_FORMAT_CONFLICT);
+            }
+            if json.is_some() {
+                json = Some(json_schema.schema.clone());
+            }
+        }
+        _ => {}
+    }
+
+    if json.is_some() || regex.is_some() || choice.is_some() || grammar.is_some() {
+        common.guided_json = json;
+        common.guided_regex = regex;
+        common.guided_choice = choice;
+        common.guided_grammar = grammar;
+        common.guided_whitespace_pattern = whitespace_pattern;
+    } else if let Some(pattern) = whitespace_pattern {
+        nested.insert("whitespace_pattern".to_string(), Value::String(pattern));
+    }
+
+    if !nested.is_empty() {
+        extra.insert(STRUCTURED_OUTPUTS_FIELD.to_string(), Value::Object(nested));
+    }
+
+    Ok(())
+}
+
 impl CommonExt {
     pub fn builder() -> CommonExtBuilder {
         CommonExtBuilder::default()
@@ -246,5 +394,320 @@ mod tests {
         let common_ext = CommonExt::builder().build().unwrap();
         let json = serde_json::to_string(&common_ext).unwrap();
         assert!(!json.contains("skip_special_tokens"));
+    }
+
+    // --- structured_outputs fold ---
+
+    use std::collections::HashMap;
+
+    use crate::openai::chat_completions::NvCreateChatCompletionRequest;
+    use crate::openai::completions::NvCreateCompletionRequest;
+    use crate::openai::validate::validate_no_unsupported_fields;
+
+    fn fold_value(
+        common: &mut CommonExt,
+        nested: serde_json::Value,
+    ) -> HashMap<String, serde_json::Value> {
+        let mut extra = HashMap::from([(STRUCTURED_OUTPUTS_FIELD.to_string(), nested)]);
+        fold_structured_outputs(common, &mut extra, None).unwrap();
+        extra
+    }
+
+    fn try_chat(body: serde_json::Value) -> anyhow::Result<NvCreateChatCompletionRequest> {
+        let mut request: NvCreateChatCompletionRequest = serde_json::from_value(body).unwrap();
+        fold_structured_outputs(
+            &mut request.common,
+            &mut request.unsupported_fields,
+            request.inner.response_format.as_ref(),
+        )?;
+        Ok(request)
+    }
+
+    fn chat(body: serde_json::Value) -> NvCreateChatCompletionRequest {
+        try_chat(body).unwrap()
+    }
+
+    #[test]
+    fn structured_outputs_each_constraint_folds_into_guided_fields() {
+        let mut common = CommonExt::default();
+        assert!(fold_value(&mut common, serde_json::json!({"choice": ["yes", "no"]})).is_empty());
+        assert_eq!(
+            common.guided_choice,
+            Some(vec!["yes".to_string(), "no".to_string()])
+        );
+
+        let mut common = CommonExt::default();
+        assert!(fold_value(&mut common, serde_json::json!({"regex": "[0-9]{3}"})).is_empty());
+        assert_eq!(common.guided_regex.as_deref(), Some("[0-9]{3}"));
+
+        let schema =
+            serde_json::json!({"type": "object", "properties": {"a": {"type": "integer"}}});
+        let mut common = CommonExt::default();
+        assert!(fold_value(&mut common, serde_json::json!({"json": schema.clone()})).is_empty());
+        assert_eq!(common.guided_json, Some(schema));
+
+        let mut common = CommonExt::default();
+        assert!(
+            fold_value(
+                &mut common,
+                serde_json::json!({"grammar": "root ::= \"a\""})
+            )
+            .is_empty()
+        );
+        assert_eq!(common.guided_grammar.as_deref(), Some("root ::= \"a\""));
+
+        let mut common = CommonExt::default();
+        assert!(fold_value(&mut common, serde_json::json!({"json_object": true})).is_empty());
+        assert_eq!(
+            common.guided_json,
+            Some(serde_json::json!({"type": "object"}))
+        );
+
+        let mut common = CommonExt::default();
+        let extra = fold_value(
+            &mut common,
+            serde_json::json!({"regex": "a+", "whitespace_pattern": " ?", "disable_any_whitespace": false, "grammar": null}),
+        );
+        assert!(extra.is_empty());
+        assert_eq!(common.guided_regex.as_deref(), Some("a+"));
+        assert_eq!(common.guided_whitespace_pattern.as_deref(), Some(" ?"));
+        assert_eq!(common.guided_grammar, None);
+    }
+
+    #[test]
+    fn structured_outputs_replaces_top_level_guided_fields_like_vllm() {
+        // vLLM's server ignores top-level guided_*; a nested constraint wins.
+        let request = chat(serde_json::json!({
+            "model": "m", "messages": [{"role": "user", "content": "hi"}],
+            "guided_choice": ["a", "b"], "guided_whitespace_pattern": "x",
+            "structured_outputs": {"regex": "[0-9]+"}
+        }));
+        assert_eq!(request.common.guided_regex.as_deref(), Some("[0-9]+"));
+        assert_eq!(request.common.guided_choice, None);
+        assert_eq!(request.common.guided_whitespace_pattern, None);
+        let options = extract_guided_decoding_options(&request).unwrap().unwrap();
+        assert_eq!(options.regex.as_deref(), Some("[0-9]+"));
+        assert!(options.choice.is_none());
+    }
+
+    #[test]
+    fn structured_outputs_chat_choice_reaches_guided_options_and_is_not_unsupported() {
+        let request = chat(serde_json::json!({
+            "model": "m", "messages": [{"role": "user", "content": "hi"}],
+            "structured_outputs": {"choice": ["positive", "negative"]}
+        }));
+        let options = extract_guided_decoding_options(&request).unwrap().unwrap();
+        assert_eq!(
+            options.choice,
+            Some(vec!["positive".to_string(), "negative".to_string()])
+        );
+        assert!(
+            !request
+                .unsupported_fields
+                .contains_key(STRUCTURED_OUTPUTS_FIELD)
+        );
+        validate_no_unsupported_fields(&request.unsupported_fields).unwrap();
+    }
+
+    #[test]
+    fn structured_outputs_completions_regex_reaches_guided_options() {
+        let mut request: NvCreateCompletionRequest = serde_json::from_value(serde_json::json!({
+            "model": "m", "prompt": "x", "structured_outputs": {"regex": "[a-z]+"}
+        }))
+        .unwrap();
+        // `/v1/completions` keeps response_format among the unknown fields, so
+        // the production call passes None here too.
+        fold_structured_outputs(&mut request.common, &mut request.unsupported_fields, None)
+            .unwrap();
+        let options = extract_guided_decoding_options(&request).unwrap().unwrap();
+        assert_eq!(options.regex.as_deref(), Some("[a-z]+"));
+        assert!(request.unsupported_fields.is_empty());
+    }
+
+    #[test]
+    fn structured_outputs_with_response_format_conflicts_like_vllm() {
+        // vLLM 0.33 merges response_format into structured_outputs and rejects two constraints.
+        let request = chat(serde_json::json!({
+            "model": "m", "messages": [{"role": "user", "content": "hi"}],
+            "response_format": {"type": "json_object"},
+            "structured_outputs": {"choice": ["a", "b"]}
+        }));
+        assert!(extract_guided_decoding_options(&request).is_err());
+    }
+
+    #[test]
+    fn structured_outputs_json_with_json_object_response_format_conflicts_like_vllm() {
+        // vLLM 0.33: response_format.json_object sets json_object beside the
+        // nested `json` -> two constraints -> 400. The folded guided_json used
+        // to shadow response_format and dodge this check.
+        let error = try_chat(serde_json::json!({
+            "model": "m", "messages": [{"role": "user", "content": "hi"}],
+            "response_format": {"type": "json_object"},
+            "structured_outputs": {
+                "json": {"type": "object", "properties": {"n": {"type": "integer"}}}
+            }
+        }))
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("one kind of structured outputs constraint")
+        );
+    }
+
+    #[test]
+    fn structured_outputs_json_with_json_schema_response_format_prefers_response_format_like_vllm()
+    {
+        // vLLM 0.33: response_format.json_schema replaces the nested `json`.
+        let rf_schema =
+            serde_json::json!({"type": "object", "properties": {"city": {"type": "string"}}});
+        let request = chat(serde_json::json!({
+            "model": "m", "messages": [{"role": "user", "content": "hi"}],
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {"name": "r", "schema": rf_schema.clone()}
+            },
+            "structured_outputs": {
+                "json": {"type": "object", "properties": {"n": {"type": "integer"}}}
+            }
+        }));
+        let options = extract_guided_decoding_options(&request).unwrap().unwrap();
+        assert_eq!(options.json, Some(rf_schema));
+        assert!(request.unsupported_fields.is_empty());
+    }
+
+    #[test]
+    fn structured_outputs_other_constraints_with_response_format_match_vllm() {
+        // regex/choice/grammar stay two constraints next to either response
+        // format (rejected by the existing validation, like vLLM's two-kind
+        // check); json_object:true and response_format:json_object are one
+        // constraint (vLLM sets a single field).
+        let rf_json_schema = serde_json::json!({
+            "type": "json_schema",
+            "json_schema": {"name": "r", "schema": {"type": "object"}}
+        });
+        let rf_json_object = serde_json::json!({"type": "json_object"});
+        let pairs = [
+            (
+                serde_json::json!({"regex": "[0-9]+"}),
+                rf_json_object.clone(),
+            ),
+            (
+                serde_json::json!({"regex": "[0-9]+"}),
+                rf_json_schema.clone(),
+            ),
+            (
+                serde_json::json!({"choice": ["a", "b"]}),
+                rf_json_object.clone(),
+            ),
+            (
+                serde_json::json!({"choice": ["a", "b"]}),
+                rf_json_schema.clone(),
+            ),
+            (
+                serde_json::json!({"grammar": "root ::= \"a\""}),
+                rf_json_object.clone(),
+            ),
+            (
+                serde_json::json!({"grammar": "root ::= \"a\""}),
+                rf_json_schema,
+            ),
+        ];
+        for (nested, response_format) in pairs {
+            let request = chat(serde_json::json!({
+                "model": "m", "messages": [{"role": "user", "content": "hi"}],
+                "response_format": response_format,
+                "structured_outputs": nested
+            }));
+            assert!(
+                extract_guided_decoding_options(&request).is_err(),
+                "expected a conflict for structured_outputs {nested:?}"
+            );
+        }
+
+        let request = chat(serde_json::json!({
+            "model": "m", "messages": [{"role": "user", "content": "hi"}],
+            "response_format": {"type": "json_object"},
+            "structured_outputs": {"json_object": true}
+        }));
+        let options = extract_guided_decoding_options(&request).unwrap().unwrap();
+        assert_eq!(options.json, Some(serde_json::json!({"type": "object"})));
+    }
+
+    // Controls: unchanged behavior.
+
+    #[test]
+    fn structured_outputs_control_legacy_guided_fields_untouched_without_nested_object() {
+        let request = chat(serde_json::json!({
+            "model": "m", "messages": [{"role": "user", "content": "hi"}],
+            "guided_choice": ["a", "b"]
+        }));
+        assert_eq!(
+            request.common.guided_choice,
+            Some(vec!["a".to_string(), "b".to_string()])
+        );
+        assert!(request.unsupported_fields.is_empty());
+    }
+
+    #[test]
+    fn structured_outputs_control_inexpressible_keys_keep_previous_handling() {
+        // structural_tag, disable_*: true, wrong types and empty choice stay unknown fields,
+        // and do not displace an existing top-level constraint.
+        let mut common = CommonExt {
+            guided_choice: Some(vec!["a".to_string()]),
+            ..Default::default()
+        };
+        let extra = fold_value(
+            &mut common,
+            serde_json::json!({
+                "structural_tag": "{}", "disable_any_whitespace": true,
+                "regex": 5, "choice": [], "json_object": false
+            }),
+        );
+        let left = extra[STRUCTURED_OUTPUTS_FIELD].as_object().unwrap();
+        let mut keys: Vec<_> = left.keys().cloned().collect();
+        keys.sort();
+        assert_eq!(
+            keys,
+            [
+                "choice",
+                "disable_any_whitespace",
+                "json_object",
+                "regex",
+                "structural_tag"
+            ]
+        );
+        assert_eq!(common.guided_choice, Some(vec!["a".to_string()]));
+        assert_eq!(common.guided_regex, None);
+
+        // whitespace_pattern without a constraint is no constraint: left alone too.
+        let mut common = CommonExt {
+            guided_regex: Some("a+".to_string()),
+            ..Default::default()
+        };
+        let extra = fold_value(&mut common, serde_json::json!({"whitespace_pattern": " "}));
+        assert_eq!(
+            extra[STRUCTURED_OUTPUTS_FIELD],
+            serde_json::json!({"whitespace_pattern": " "})
+        );
+        assert_eq!(common.guided_regex.as_deref(), Some("a+"));
+        assert_eq!(common.guided_whitespace_pattern, None);
+
+        let mut common = CommonExt::default();
+        let extra = fold_value(&mut common, serde_json::json!("not-an-object"));
+        assert_eq!(
+            extra[STRUCTURED_OUTPUTS_FIELD],
+            serde_json::json!("not-an-object")
+        );
+    }
+
+    #[test]
+    fn structured_outputs_control_response_format_alone_unchanged() {
+        let request = chat(serde_json::json!({
+            "model": "m", "messages": [{"role": "user", "content": "hi"}],
+            "response_format": {"type": "json_object"}
+        }));
+        let options = extract_guided_decoding_options(&request).unwrap().unwrap();
+        assert_eq!(options.json, Some(serde_json::json!({"type": "object"})));
     }
 }

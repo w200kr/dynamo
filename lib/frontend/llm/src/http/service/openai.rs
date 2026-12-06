@@ -72,6 +72,7 @@ use dynamo_frontend_protocols::openai::chat_completions::{
     allowed_tools::{AllowedToolsRequest, ToolAllowlist},
     tool_call_merge::{ToolCallMergeOutcome, merge_tool_call_chunk},
 };
+use dynamo_frontend_protocols::openai::common_ext::fold_structured_outputs;
 use dynamo_frontend_protocols::openai::{
     MediaDelivery, ParsingOptions,
     audios::{NvAudioSpeechResponse, NvCreateAudioSpeechRequest},
@@ -1543,6 +1544,10 @@ async fn handler_completions(
 ) -> Result<Response, ErrorResponse> {
     let body = read_json_request_body(&headers, body).await?;
     let mut request: NvCreateCompletionRequest = parse_json_request("completions", &body)?;
+    // `/v1/completions` does not support `response_format` (it stays among the
+    // unknown fields), so no response_format composition happens here.
+    fold_structured_outputs(&mut request.common, &mut request.unsupported_fields, None)
+        .map_err(ErrorMessage::bad_request)?;
     if *FORCE_INCLUDE_USAGE && request.inner.stream.unwrap_or(false) {
         delta_common::force_include_usage(&mut request.inner.stream_options);
     }
@@ -3011,6 +3016,19 @@ async fn handler_chat_completions(
             return Err(error);
         }
     };
+    // Fold `structured_outputs` with vLLM's response_format composition; a
+    // folded constraint colliding with `response_format` is a 400 here, before
+    // the guided-decoding validation that cannot see the fold's origin.
+    if let Err(error) = fold_structured_outputs(
+        &mut request.common,
+        &mut request.unsupported_fields,
+        request.inner.response_format.as_ref(),
+    ) {
+        let error = ErrorMessage::bad_request(error);
+        lifecycle_request.record_session(&request_id, None);
+        terminal.finish(terminal_outcome_for_error_response(&error));
+        return Err(error);
+    }
     if *FORCE_INCLUDE_USAGE && request.inner.stream.unwrap_or(false) {
         delta_common::force_include_usage(&mut request.inner.stream_options);
     }
